@@ -95,6 +95,9 @@ public class RouterBackgroundService extends Service {
     private static final int NOTIFICATION_ID = 30320;
     private static final long RETRY_DELAY_MS = 15000L;
     private static final long ROUTER_PROBE_TIMEOUT_MS = 2500L;
+    // Independent from Traffic polling: MAC/device tasks must reconnect even
+    // when live Traffic monitoring has been switched off.
+    private static final long ROUTER_RECONNECT_INTERVAL_MS = 15000L;
     private static final long PAGE_TIMEOUT_MS = 15000L;
     private static final String TRAFFIC_PATH = "/sys_iptAccount.asp";
     private static final long MAC_AUTO_INTERVAL_MS = 15000L;
@@ -108,6 +111,8 @@ public class RouterBackgroundService extends Service {
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback wifiCallback;
     private Network wifiNetwork;
+    private Network probingNetwork;
+    private Network pendingProbeNetwork;
     private WebView monitorWebView;
     private WebView macAutomationWebView;
     private WebView deviceScanWebView;
@@ -149,6 +154,7 @@ public class RouterBackgroundService extends Service {
     };
 
     private final Runnable pollRunnable = this::pollTrafficStatistics;
+    private final Runnable routerReconnectRunnable = this::runRouterReconnectCycle;
     private final Runnable deviceScanRunnable = this::runDeviceScanCycle;
     private final Runnable deviceScanWatchdog = () -> {
         if (!deviceScanBusy) return;
@@ -164,6 +170,7 @@ public class RouterBackgroundService extends Service {
         routerReachable = false;
         updateStatus("انتهت مهلة تحميل صفحة الإحصائيات. سأعيد فحص الراوتر والمحاولة تلقائياً.");
         if (wifiNetwork != null) probeRouter(wifiNetwork);
+        scheduleRouterReconnect(1000L);
         schedulePoll(RETRY_DELAY_MS);
     };
 
@@ -185,6 +192,7 @@ public class RouterBackgroundService extends Service {
             prefs.edit().putBoolean(PREF_ENABLED, false).apply();
             mainHandler.removeCallbacks(pollRunnable);
             updateStatus("تم إيقاف مراقبة حركة البيانات. أتمتة MAC تستمر إن كانت مفعّلة.");
+            if (hasAnyEnabledTask()) scheduleRouterReconnect(0L);
             stopServiceIfIdle();
             return START_STICKY;
         }
@@ -248,6 +256,7 @@ public class RouterBackgroundService extends Service {
             macAutomationAuthRequired = false;
             deviceScanAuthRequired = false;
             if (monitoring && routerReachable) {
+                scheduleRouterReconnect(0L);
                 if (isTrafficEnabled()) loadTrafficPage();
                 if (isMacTaskActive()) {
                     macAutomationFramesReady = false;
@@ -296,8 +305,10 @@ public class RouterBackgroundService extends Service {
 
     private void startMonitoring() {
         if (monitoring) {
+            registerWifiCallback();
             acquireLocks();
             discoverCurrentWifiNetwork();
+            scheduleRouterReconnect(0L);
             if (isTrafficEnabled()) schedulePoll(0L);
             if (isMacTaskActive()) scheduleMacAutomation(0L);
             if (hasAnyEnabledTask()) scheduleDeviceScan(1000L);
@@ -305,35 +316,30 @@ public class RouterBackgroundService extends Service {
         }
         monitoring = true;
         stopRequested = false;
+        registerWifiCallback();
         acquireLocks();
         macAutomationStopping = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getBoolean(PREF_MAC_AUTO_STOPPING, false);
         updateStatus("خدمة الخلفية تعمل: مراقبة المشتركين وأتمتة MAC حسب الخيارات المفعّلة. أنتظر Wi-Fi المحلي؛ لا يلزم إنترنت خارجي.");
         discoverCurrentWifiNetwork();
+        scheduleRouterReconnect(1000L);
         if (isTrafficEnabled()) schedulePoll(RETRY_DELAY_MS);
         if (isMacTaskActive()) scheduleMacAutomation(RETRY_DELAY_MS);
         if (hasAnyEnabledTask()) scheduleDeviceScan(1000L);
     }
 
     private void registerWifiCallback() {
-        if (connectivityManager == null || wifiCallback != null) return;
+        if (connectivityManager == null || wifiCallback != null || !monitoring) return;
         try {
             NetworkRequest request = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                     .build();
-            wifiCallback = new ConnectivityManager.NetworkCallback() {
+            ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
                     mainHandler.post(() -> {
                         if (!monitoring) return;
-                        wifiNetwork = network;
-                        routerReachable = false;
-                        authRequired = false;
-                        acquireLocks();
-                        updateStatus("تم العثور على اتصال Wi-Fi. أفحص الوصول المحلي إلى الراوتر...");
-                        macAutomationFramesReady = false;
-                        deviceScanFramesReady = false;
-                        probeRouter(network);
+                        handleWifiNetworkAvailable(network);
                     });
                 }
 
@@ -344,6 +350,9 @@ public class RouterBackgroundService extends Service {
                             wifiNetwork = null;
                             routerReachable = false;
                             pageLoading = false;
+                            authRequired = false;
+                            macAutomationAuthRequired = false;
+                            deviceScanAuthRequired = false;
                             macAutomationFramesReady = false;
                             macAutomationBusy = false;
                             mainHandler.removeCallbacks(macAutomationWatchdog);
@@ -351,23 +360,62 @@ public class RouterBackgroundService extends Service {
                             deviceScanFramesReady = false;
                             deviceScanBusy = false;
                             mainHandler.removeCallbacks(deviceScanWatchdog);
-                            releaseLocks();
+                            releaseWifiLockOnly();
                             try {
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                                     connectivityManager.bindProcessToNetwork(null);
                                 }
                             } catch (Exception ignored) { }
-                            updateStatus("انقطع Wi-Fi عن الهاتف. مهام الخلفية لم تتوقف؛ أنتظر عودة الاتصال بالراوتر تلقائياً.");
+                            updateStatus("انقطع Wi-Fi عن الهاتف. الخدمة وأتمتة MAC ما زالتا مفعّلتين؛ أواصل فحص الشبكة وأعيد الاتصال تلقائياً عند عودتها.");
                             if (isTrafficEnabled()) schedulePoll(RETRY_DELAY_MS);
                             if (isMacTaskActive()) scheduleMacAutomation(RETRY_DELAY_MS);
                             if (hasAnyEnabledTask()) scheduleDeviceScan(RETRY_DELAY_MS);
+                            scheduleRouterReconnect(1000L);
                         }
                     });
                 }
             };
-            connectivityManager.registerNetworkCallback(request, wifiCallback);
+            connectivityManager.registerNetworkCallback(request, callback);
+            wifiCallback = callback;
         } catch (Exception e) {
-            updateStatus("تعذر تسجيل مراقبة Wi-Fi: " + safeMessage(e));
+            // Leave the callback null so the independent watchdog can retry registration.
+            wifiCallback = null;
+            updateStatus("تعذر تسجيل مراقبة Wi-Fi مؤقتاً: " + safeMessage(e) + ". سأعيد محاولة التسجيل تلقائياً.");
+            scheduleRouterReconnect(RETRY_DELAY_MS);
+        }
+    }
+
+    private void handleWifiNetworkAvailable(Network network) {
+        if (network == null) return;
+        boolean changed = wifiNetwork == null || !wifiNetwork.equals(network);
+        wifiNetwork = network;
+        if (changed) {
+            routerReachable = false;
+            authRequired = false;
+            macAutomationAuthRequired = false;
+            deviceScanAuthRequired = false;
+            pageLoading = false;
+            macAutomationFramesReady = false;
+            deviceScanFramesReady = false;
+            macAutomationBusy = false;
+            deviceScanBusy = false;
+            mainHandler.removeCallbacks(macAutomationWatchdog);
+            mainHandler.removeCallbacks(deviceScanWatchdog);
+            mainHandler.removeCallbacks(pageTimeoutRunnable);
+            updateStatus("عاد اتصال Wi-Fi أو تغيّرت الشبكة. أعيد فحص الراوتر واستئناف مهام الخلفية دون طلب اتصال يدوي.");
+        }
+        acquireLocks();
+        probeRouter(network);
+        scheduleRouterReconnect(RETRY_DELAY_MS);
+    }
+
+    private boolean isWifiNetworkAvailable(Network network) {
+        if (network == null || connectivityManager == null) return false;
+        try {
+            NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(network);
+            return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        } catch (Exception ignored) {
+            return false;
         }
     }
 
@@ -378,85 +426,165 @@ public class RouterBackgroundService extends Service {
             for (Network network : networks) {
                 NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(network);
                 if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                    wifiNetwork = network;
-                    acquireLocks();
-                    probeRouter(network);
+                    handleWifiNetworkAvailable(network);
                     return;
                 }
             }
         } catch (Exception ignored) { }
-        wifiNetwork = null;
-        routerReachable = false;
-        releaseLocks();
-        updateStatus("بانتظار اتصال Wi-Fi. ستستأنف مراقبة المشتركين وأتمتة MAC تلقائياً عند الاتصال بالشبكة المحلية.");
+        if (wifiNetwork != null || routerReachable) {
+            wifiNetwork = null;
+            routerReachable = false;
+            authRequired = false;
+            macAutomationAuthRequired = false;
+            deviceScanAuthRequired = false;
+            macAutomationFramesReady = false;
+            deviceScanFramesReady = false;
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) connectivityManager.bindProcessToNetwork(null);
+            } catch (Exception ignored) { }
+        }
+        // Keep the CPU wake lock while an enabled background task is waiting;
+        // release only the Wi-Fi radio lock when no Wi-Fi network is available.
+        releaseWifiLockOnly();
+        updateStatus("بانتظار اتصال Wi-Fi المحلي. خدمة الخلفية مستمرة وتعيد البحث عن الراوتر كل 15 ثانية.");
         if (isMacTaskActive()) scheduleMacAutomation(RETRY_DELAY_MS);
         if (hasAnyEnabledTask()) scheduleDeviceScan(RETRY_DELAY_MS);
     }
 
+    private void scheduleRouterReconnect(long delayMs) {
+        mainHandler.removeCallbacks(routerReconnectRunnable);
+        if (monitoring && hasAnyEnabledTask()) {
+            mainHandler.postDelayed(routerReconnectRunnable, Math.max(500L, delayMs));
+        }
+    }
+
+    /**
+     * Independent connection watchdog. It is deliberately not tied to the
+     * Traffic Statistics switch: MAC scheduling and connected-device refresh
+     * must reconnect even if traffic polling is disabled.
+     */
+    private void runRouterReconnectCycle() {
+        if (!monitoring || !hasAnyEnabledTask()) return;
+        if (connectivityManager == null) {
+            connectivityManager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        }
+        registerWifiCallback();
+
+        if (wifiNetwork == null || !isWifiNetworkAvailable(wifiNetwork)) {
+            discoverCurrentWifiNetwork();
+        } else if (!routerReachable
+                || System.currentTimeMillis() - lastRouterProbeAt >= ROUTER_RECONNECT_INTERVAL_MS) {
+            probeRouter(wifiNetwork);
+        }
+        scheduleRouterReconnect(ROUTER_RECONNECT_INTERVAL_MS);
+    }
+
     private void probeRouter(Network network) {
-        if (!monitoring || network == null || checkingRouter) return;
+        if (!monitoring || network == null) return;
+        if (checkingRouter) {
+            if (probingNetwork == null || !probingNetwork.equals(network)) pendingProbeNetwork = network;
+            return;
+        }
         checkingRouter = true;
-        networkExecutor.execute(() -> {
-            boolean reachable = false;
-            Socket socket = null;
-            try {
-                socket = network.getSocketFactory().createSocket();
-                socket.connect(new InetSocketAddress(routerHost, 80), (int) ROUTER_PROBE_TIMEOUT_MS);
-                reachable = true;
-            } catch (Exception ignored) {
-                reachable = false;
-            } finally {
-                if (socket != null) {
-                    try { socket.close(); } catch (Exception ignored) { }
-                }
-            }
-            final boolean result = reachable;
-            mainHandler.post(() -> {
-                checkingRouter = false;
-                if (!monitoring || wifiNetwork == null || !wifiNetwork.equals(network)) return;
-                lastRouterProbeAt = System.currentTimeMillis();
-                if (result) {
-                    routerReachable = true;
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            connectivityManager.bindProcessToNetwork(network);
-                        }
-                    } catch (Exception ignored) { }
-                    if (isTrafficEnabled()) {
-                        ensureMonitorWebView();
-                        if (!authRequired && !pageLoading) {
-                            if (monitorWebView == null || monitorWebView.getUrl() == null) loadTrafficPage();
-                            else if (!isTrafficPage(monitorWebView.getUrl())) loadTrafficPage();
-                            else schedulePoll(0L);
-                        }
+        probingNetwork = network;
+        try {
+            networkExecutor.execute(() -> {
+                boolean reachable = false;
+                Socket socket = null;
+                try {
+                    socket = network.getSocketFactory().createSocket();
+                    socket.connect(new InetSocketAddress(routerHost, 80), (int) ROUTER_PROBE_TIMEOUT_MS);
+                    reachable = true;
+                } catch (Exception ignored) {
+                    reachable = false;
+                } finally {
+                    if (socket != null) {
+                        try { socket.close(); } catch (Exception ignored) { }
                     }
-                    if (hasAnyEnabledTask()) scheduleDeviceScan(1000L);
-                    if (isMacTaskActive()) {
-                        ensureMacAutomationWebView();
-                        if (!macAutomationAuthRequired) {
-                            if (macAutomationWebView == null || macAutomationWebView.getUrl() == null
-                                    || !isAllowedRouterUri(Uri.parse(macAutomationWebView.getUrl()))) {
-                                loadMacAutomationShell();
+                }
+                final boolean result = reachable;
+                mainHandler.post(() -> {
+                    checkingRouter = false;
+                    probingNetwork = null;
+                    Network queued = pendingProbeNetwork;
+                    pendingProbeNetwork = null;
+                    if (!monitoring) return;
+                    if (wifiNetwork == null || !wifiNetwork.equals(network)) {
+                        if (queued != null) probeRouter(queued);
+                        else scheduleRouterReconnect(0L);
+                        return;
+                    }
+                    lastRouterProbeAt = System.currentTimeMillis();
+                    if (result) {
+                        boolean recovered = !routerReachable;
+                        routerReachable = true;
+                        if (recovered) {
+                            // A router outage may have left old WebViews marked as
+                            // authentication-blocked or their frames in a stale state.
+                            // Retry them; each WebView will use saved HTTP-auth credentials.
+                            authRequired = false;
+                            macAutomationAuthRequired = false;
+                            deviceScanAuthRequired = false;
+                            pageLoading = false;
+                            macAutomationFramesReady = false;
+                            deviceScanFramesReady = false;
+                            macAutomationBusy = false;
+                            deviceScanBusy = false;
+                            mainHandler.removeCallbacks(macAutomationWatchdog);
+                            mainHandler.removeCallbacks(deviceScanWatchdog);
+                            mainHandler.removeCallbacks(pageTimeoutRunnable);
+                        }
+                        try {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                connectivityManager.bindProcessToNetwork(network);
                             }
-                            scheduleMacAutomation(500L);
+                        } catch (Exception ignored) { }
+                        if (isTrafficEnabled()) {
+                            ensureMonitorWebView();
+                            if (!authRequired && !pageLoading) {
+                                if (recovered || monitorWebView == null || monitorWebView.getUrl() == null
+                                        || !isTrafficPage(monitorWebView.getUrl())) loadTrafficPage();
+                                else schedulePoll(0L);
+                            }
                         }
+                        if (hasAnyEnabledTask()) {
+                            if (recovered) loadDeviceScanShell();
+                            scheduleDeviceScan(1000L);
+                        }
+                        if (isMacTaskActive()) {
+                            ensureMacAutomationWebView();
+                            if (!macAutomationAuthRequired) {
+                                if (recovered || macAutomationWebView == null || macAutomationWebView.getUrl() == null
+                                        || !isAllowedRouterUri(Uri.parse(macAutomationWebView.getUrl()))) {
+                                    loadMacAutomationShell();
+                                }
+                                scheduleMacAutomation(500L);
+                            }
+                        }
+                        if (!authRequired) updateStatus("الراوتر متاح عبر Wi-Fi المحلي. تم فحص الاتصال تلقائياً واستئناف مهام الخلفية.");
+                    } else {
+                        routerReachable = false;
+                        macAutomationBusy = false;
+                        macAutomationFramesReady = false;
+                        mainHandler.removeCallbacks(macAutomationWatchdog);
+                        deviceScanBusy = false;
+                        deviceScanFramesReady = false;
+                        mainHandler.removeCallbacks(deviceScanWatchdog);
+                        updateStatus("Wi-Fi متصل لكن واجهة الراوتر لا تستجيب. سأعيد اختبار العنوان المحلي كل 15 ثانية وأستأنف المهام عند عودته.");
+                        if (isTrafficEnabled()) schedulePoll(RETRY_DELAY_MS);
+                        if (isMacTaskActive()) scheduleMacAutomation(RETRY_DELAY_MS);
+                        if (hasAnyEnabledTask()) scheduleDeviceScan(RETRY_DELAY_MS);
                     }
-                    if (!authRequired) updateStatus("الراوتر متاح عبر Wi-Fi المحلي. تستمر المراقبة والأتمتة حتى لو انقطع الإنترنت الخارجي.");
-                } else {
-                    routerReachable = false;
-                    macAutomationBusy = false;
-                    macAutomationFramesReady = false;
-                    mainHandler.removeCallbacks(macAutomationWatchdog);
-                    deviceScanBusy = false;
-                    deviceScanFramesReady = false;
-                    mainHandler.removeCallbacks(deviceScanWatchdog);
-                    updateStatus("Wi-Fi متصل، لكن " + routerHost + " لا يستجيب الآن. سأعيد الفحص تلقائياً دون إيقاف الخدمة.");
-                    if (isTrafficEnabled()) schedulePoll(RETRY_DELAY_MS);
-                    if (isMacTaskActive()) scheduleMacAutomation(RETRY_DELAY_MS);
-                    if (hasAnyEnabledTask()) scheduleDeviceScan(RETRY_DELAY_MS);
-                }
+                    scheduleRouterReconnect(ROUTER_RECONNECT_INTERVAL_MS);
+                    if (queued != null && !queued.equals(network)) probeRouter(queued);
+                });
             });
-        });
+        } catch (Exception e) {
+            checkingRouter = false;
+            probingNetwork = null;
+            updateStatus("تعذر بدء فحص اتصال الراوتر: " + safeMessage(e) + ". سأعيد المحاولة.");
+            scheduleRouterReconnect(RETRY_DELAY_MS);
+        }
     }
 
     private void ensureMonitorWebView() {
@@ -518,12 +646,25 @@ public class RouterBackgroundService extends Service {
                 @Override
                 public void onReceivedHttpAuthRequest(WebView view, HttpAuthHandler handler,
                                                       String host, String realm) {
-                    authRequired = true;
+                    String[] credentials = null;
+                    try {
+                        credentials = WebViewDatabase.getInstance(RouterBackgroundService.this)
+                                .getHttpAuthUsernamePassword(host, realm);
+                    } catch (Exception ignored) { }
                     pageLoading = false;
                     mainHandler.removeCallbacks(pageTimeoutRunnable);
-                    handler.cancel();
-                    updateStatus("تسجيل الدخول إلى الراوتر مطلوب. افتح التطبيق وسجّل الدخول من صفحة الراوتر، ثم أعد المحاولة.");
+                    if (credentials != null && credentials.length >= 2
+                            && credentials[0] != null && credentials[1] != null) {
+                        authRequired = false;
+                        handler.proceed(credentials[0], credentials[1]);
+                        updateStatus("أعيدت مصادقة خدمة المراقبة تلقائياً باستخدام بيانات الدخول المحفوظة.");
+                    } else {
+                        authRequired = true;
+                        handler.cancel();
+                        updateStatus("يلزم تسجيل الدخول إلى الراوتر مرة واحدة من التطبيق؛ ستستأنف الخدمة تلقائياً بعد حفظ بيانات الدخول.");
+                    }
                     schedulePoll(RETRY_DELAY_MS);
+                    scheduleRouterReconnect(RETRY_DELAY_MS);
                 }
 
                 @Override
@@ -533,7 +674,8 @@ public class RouterBackgroundService extends Service {
                         pageLoading = false;
                         mainHandler.removeCallbacks(pageTimeoutRunnable);
                         routerReachable = false;
-                        updateStatus("تعذر تحميل إحصائيات الراوتر مؤقتاً. سأنتظر الشبكة وأعيد الاتصال تلقائياً.");
+                        updateStatus("تعذر تحميل إحصائيات الراوتر مؤقتاً. سأعيد اختبار الاتصال المحلي واستئناف المراقبة تلقائياً.");
+                        scheduleRouterReconnect(1000L);
                         schedulePoll(RETRY_DELAY_MS);
                     }
                 }
@@ -808,7 +950,9 @@ public class RouterBackgroundService extends Service {
                         deviceScanBusy = false;
                         mainHandler.removeCallbacks(deviceScanWatchdog);
                         deviceScanFailures++;
-                        broadcastDeviceStatus("تعذر تحميل صفحة تحديث الأجهزة مؤقتاً؛ ستتم إعادة المحاولة دون التأثير في مراقبة السرعة أو أتمتة MAC.");
+                        routerReachable = false;
+                        broadcastDeviceStatus("تعذر تحميل صفحة تحديث الأجهزة مؤقتاً؛ سأفحص اتصال الراوتر وأعيد المحاولة دون إيقاف بقية المهام.");
+                        scheduleRouterReconnect(1000L);
                         scheduleDeviceScan(RETRY_DELAY_MS);
                     }
                 }
@@ -822,8 +966,10 @@ public class RouterBackgroundService extends Service {
                         deviceScanBusy = false;
                         mainHandler.removeCallbacks(deviceScanWatchdog);
                         deviceScanFailures++;
+                        if (response.getStatusCode() >= 500) routerReachable = false;
                         broadcastDeviceStatus("أعاد الراوتر HTTP " + response.getStatusCode()
                                 + " أثناء تحديث الأجهزة؛ سأعيد المحاولة.");
+                        scheduleRouterReconnect(1000L);
                         scheduleDeviceScan(RETRY_DELAY_MS);
                     }
                 }
@@ -1057,6 +1203,7 @@ public class RouterBackgroundService extends Service {
         if (isMacStopping()) return;
         monitoring = false;
         mainHandler.removeCallbacks(pollRunnable);
+        mainHandler.removeCallbacks(routerReconnectRunnable);
         mainHandler.removeCallbacks(macAutomationRunnable);
         mainHandler.removeCallbacks(deviceScanRunnable);
         mainHandler.removeCallbacks(deviceScanWatchdog);
@@ -1166,7 +1313,9 @@ public class RouterBackgroundService extends Service {
                         macAutomationFramesReady = false;
                         macAutomationBusy = false;
                         mainHandler.removeCallbacks(macAutomationWatchdog);
-                        updateMacStatus("تعذر تحميل صفحة أتمتة MAC مؤقتاً. سأنتظر عودة الراوتر وأعيد المحاولة.");
+                        routerReachable = false;
+                        updateMacStatus("تعذر تحميل صفحة أتمتة MAC مؤقتاً. سأفحص الاتصال بالراوتر وأعيد المحاولة تلقائياً.");
+                        scheduleRouterReconnect(1000L);
                         scheduleMacAutomation(RETRY_DELAY_MS);
                     }
                 }
@@ -2312,11 +2461,15 @@ public class RouterBackgroundService extends Service {
         } catch (Exception ignored) { }
     }
 
+    private void releaseWifiLockOnly() {
+        try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); }
+        catch (Exception ignored) { }
+    }
+
     private void releaseLocks() {
         try { if (cpuWakeLock != null && cpuWakeLock.isHeld()) cpuWakeLock.release(); }
         catch (Exception ignored) { }
-        try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); }
-        catch (Exception ignored) { }
+        releaseWifiLockOnly();
     }
 
     private void updateStatus(String value) {
@@ -2398,6 +2551,7 @@ public class RouterBackgroundService extends Service {
         if (connectivityManager != null && wifiCallback != null) {
             try { connectivityManager.unregisterNetworkCallback(wifiCallback); }
             catch (Exception ignored) { }
+            wifiCallback = null;
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
