@@ -1343,16 +1343,19 @@ public class RouterBackgroundService extends Service {
         if (macAutomationWebView == null || !routerReachable) return;
         String js = "(function(){try{var base=location.protocol+'//'+location.host;function add(id,path){var f=document.getElementById(id);if(!f){f=document.createElement('iframe');f.id=id;f.name=id;f.setAttribute('aria-hidden','true');f.style.cssText='position:absolute;left:-10000px;top:-10000px;width:1px;height:1px;border:0;';f.src=base+path;(document.body||document.documentElement).appendChild(f);}return f;}" +
                 "var m=add('tendaW303MacAutomationFrame','/firewall_mac.asp');var t=add('tendaW303ClockFrame','/system_hostname.asp');" +
-                "var md=m.contentDocument,td=t.contentDocument;try{var mp=md&&md.location?new URL(md.location.href).pathname:'';if(md&&md.readyState==='complete'&&(mp!='/firewall_mac.asp'||!md.getElementById('curNum')))m.src=base+'/firewall_mac.asp?__tenda_auto='+Date.now();}catch(e){m.src=base+'/firewall_mac.asp?__tenda_auto='+Date.now();}" +
-                "var ready=!!(md&&md.readyState==='complete'&&md.getElementById('curNum')&&(md.forms['frmSetup']||md.querySelector('form')));return JSON.stringify({mac:ready,clock:!!(td&&td.readyState==='complete')});" +
+                "var md=m.contentDocument,td=t.contentDocument;try{var mp=md&&md.location?new URL(md.location.href).pathname.toLowerCase():'';if(md&&md.readyState==='complete'&&(mp!='/firewall_mac.asp'||!md.getElementById('curNum')))m.src=base+'/firewall_mac.asp?__tenda_auto='+Date.now();}catch(e){m.src=base+'/firewall_mac.asp?__tenda_auto='+Date.now();}" +
+                "try{var tp=td&&td.location?new URL(td.location.href).pathname.toLowerCase():'';if(!t.src||new URL(t.src).pathname.toLowerCase()!='/system_hostname.asp')t.src=base+'/system_hostname.asp?__tenda_clock_init='+Date.now();}catch(e){t.src=base+'/system_hostname.asp?__tenda_clock_init='+Date.now();}" +
+                "var clockReady=false;try{clockReady=!!(td&&td.readyState==='complete'&&new URL(td.location.href).pathname.toLowerCase()==='/system_hostname.asp');}catch(e){}" +
+                "var ready=!!(md&&md.readyState==='complete'&&md.getElementById('curNum')&&(md.forms['frmSetup']||md.querySelector('form')));return JSON.stringify({mac:ready,clock:clockReady});" +
                 "}catch(e){return JSON.stringify({error:String(e)});}})()";
         macAutomationWebView.evaluateJavascript(js, raw -> {
             JSONObject result = parseJsJson(raw);
             if (result != null && result.optBoolean("mac", false) && result.optBoolean("clock", false)) {
                 macAutomationFramesReady = true;
                 callback.run();
-            } else if (attempt < 18) {
-                mainHandler.postDelayed(() -> ensureMacAutomationFrames(attempt + 1, callback), 650L);
+            } else if (attempt + 1 < RouterClockReadLogic.MAX_ATTEMPTS) {
+                mainHandler.postDelayed(() -> ensureMacAutomationFrames(attempt + 1, callback),
+                        RouterClockReadLogic.POLL_INTERVAL_MS);
             } else {
                 macAutomationFramesReady = false;
                 macAutomationBusy = false;
@@ -2258,21 +2261,104 @@ public class RouterBackgroundService extends Service {
                 && a.optBoolean("enabled", false) == b.optBoolean("enabled", false);
     }
 
+    private static final class ClockReadSession {
+        final ClockCallback callback;
+        final long startedAt = SystemClock.elapsedRealtime();
+        int attempts = 0;
+        String lastError = "صفحة Time Settings لم تكتمل بعد";
+        boolean completed = false;
+        Runnable timeoutRunnable;
+
+        ClockReadSession(ClockCallback callback) {
+            this.callback = callback;
+        }
+    }
+
+    /**
+     * Refreshes the router clock page and waits for its actual document load.
+     * The old implementation read the iframe after a fixed 950 ms delay, which
+     * intermittently sampled the previous/incomplete document on slower routers.
+     */
     private void readRouterClock(ClockCallback callback) {
-        String refresh = "(function(){var f=document.getElementById('tendaW303ClockFrame');if(!f)return JSON.stringify({ok:false,error:'إطار ساعة الراوتر غير موجود'});f.src=location.protocol+'//'+location.host+'/system_hostname.asp?__tenda_clock='+Date.now();return JSON.stringify({ok:true});})()";
-        macAutomationWebView.evaluateJavascript(refresh, raw -> mainHandler.postDelayed(() -> {
-            String read = "(function(){try{var f=document.getElementById('tendaW303ClockFrame'),d=f&&f.contentDocument;if(!d||d.readyState!=='complete')return JSON.stringify({ok:false,error:'صفحة Time Settings لم تكتمل'});" +
-                    "var names=['year','month','day','hour','minute','second'],o={};function numeric(e){return e&&/^\\d+$/.test(String(e.value||'').trim())?parseInt(e.value,10):null;}" +
-                    "for(var n=0;n<names.length;n++){var key=names[n],els=d.querySelectorAll('input');for(var i=0;i<els.length;i++){var id=((els[i].id||'')+' '+(els[i].name||'')).toLowerCase();if(id===key||id.indexOf(key)>=0){o[key]=numeric(els[i]);break;}}}" +
-                    "if(names.some(function(n){return typeof o[n]!=='number';})){var ins=d.querySelectorAll('input[type=text],input:not([type])'),vals=[];for(var j=0;j<ins.length;j++){var v=String(ins[j].value||'').trim();if(/^\\d+$/.test(v))vals.push(parseInt(v,10));}var y=-1;for(var k=0;k<vals.length;k++)if(vals[k]>=2000&&vals[k]<=2099){y=k;break;}if(y>=0&&vals.length>=y+6){o={year:vals[y],month:vals[y+1],day:vals[y+2],hour:vals[y+3],minute:vals[y+4],second:vals[y+5]};}}" +
-                    "if(!(o.year>=2000&&o.year<=2099&&o.month>=1&&o.month<=12&&o.day>=1&&o.day<=31&&o.hour>=0&&o.hour<=23&&o.minute>=0&&o.minute<=59&&o.second>=0&&o.second<=59))return JSON.stringify({ok:false,error:'لم أتعرف على حقول التاريخ والوقت في صفحة Time Settings'});" +
-                    "var dt=new Date(o.year,o.month-1,o.day,12,0,0),wd=dt.getDay();o.weekday=wd;o.date=String(o.year)+'-'+('0'+o.month).slice(-2)+'-'+('0'+o.day).slice(-2);o.ok=true;return JSON.stringify(o);}catch(e){return JSON.stringify({ok:false,error:String(e)});}})()";
-            macAutomationWebView.evaluateJavascript(read, readRaw -> {
-                JSONObject clock = parseJsJson(readRaw);
-                if (clock == null || !clock.optBoolean("ok", false)) callback.onResult(null, clock == null ? "تعذر قراءة ساعة الراوتر." : clock.optString("error"));
-                else callback.onResult(clock, null);
+        if (macAutomationWebView == null || !routerReachable) {
+            callback.onResult(null, "واجهة الراوتر غير متاحة لقراءة ساعة Time Settings.");
+            return;
+        }
+        ClockReadSession session = new ClockReadSession(callback);
+        session.timeoutRunnable = () -> completeClockRead(session, null,
+                "لم تكتمل قراءة صفحة Time Settings خلال 15 ثانية. آخر حالة: " + session.lastError);
+        mainHandler.postDelayed(session.timeoutRunnable, RouterClockReadLogic.TIMEOUT_MS);
+
+        String refresh = "(function(){try{var f=document.getElementById('tendaW303ClockFrame');if(!f)return JSON.stringify({ok:false,error:'إطار ساعة الراوتر غير موجود'});f.src=location.protocol+'//'+location.host+'/system_hostname.asp?__tenda_clock='+Date.now();return JSON.stringify({ok:true});}catch(e){return JSON.stringify({ok:false,error:String(e)});}})()";
+        try {
+            macAutomationWebView.evaluateJavascript(refresh, raw -> {
+                if (session.completed) return;
+                JSONObject result = parseJsJson(raw);
+                if (result == null || !result.optBoolean("ok", false)) {
+                    session.lastError = result == null ? "تعذر تحديث إطار Time Settings" : result.optString("error", "تعذر تحديث إطار Time Settings");
+                }
+                mainHandler.postDelayed(() -> pollRouterClock(session), 150L);
             });
-        }, 950L));
+        } catch (Exception e) {
+            session.lastError = "تعذر طلب تحديث صفحة Time Settings: " + safeMessage(e);
+            mainHandler.postDelayed(() -> pollRouterClock(session), 150L);
+        }
+    }
+
+    private void pollRouterClock(ClockReadSession session) {
+        if (session.completed) return;
+        if (macAutomationWebView == null || !routerReachable) {
+            completeClockRead(session, null, "انقطع الاتصال أثناء انتظار صفحة Time Settings.");
+            return;
+        }
+        if (!RouterClockReadLogic.shouldRetry(session.attempts, SystemClock.elapsedRealtime() - session.startedAt)) {
+            completeClockRead(session, null, "تعذرت قراءة ساعة الراوتر بعد " + session.attempts + " محاولة. آخر حالة: " + session.lastError);
+            return;
+        }
+
+        session.attempts++;
+        String read = "(function(){try{var f=document.getElementById('tendaW303ClockFrame'),d=f&&f.contentDocument;if(!d||d.readyState!=='complete')return JSON.stringify({ok:false,error:'صفحة Time Settings لم تكتمل بعد'});" +
+                "var path='';try{path=(d.location.pathname||'').toLowerCase();}catch(e){}if(path&&path!='/system_hostname.asp')return JSON.stringify({ok:false,error:'إطار الساعة لم يصل إلى صفحة Time Settings بعد'});" +
+                "var names=['year','month','day','hour','minute','second'],o={};function numeric(e){return e&&/^\\d+$/.test(String(e.value||'').trim())?parseInt(e.value,10):null;}" +
+                "for(var n=0;n<names.length;n++){var key=names[n],els=d.querySelectorAll('input');for(var i=0;i<els.length;i++){var id=((els[i].id||'')+' '+(els[i].name||'')).toLowerCase();if(id===key||id.indexOf(key)>=0){o[key]=numeric(els[i]);break;}}}" +
+                "if(['year','month','day','hour','minute'].some(function(n){return typeof o[n]!=='number';})){var ins=d.querySelectorAll('input[type=text],input:not([type]),input[type=number]'),vals=[];for(var j=0;j<ins.length;j++){var v=String(ins[j].value||'').trim();if(/^\\d+$/.test(v))vals.push(parseInt(v,10));}var y=-1;for(var k=0;k<vals.length;k++)if(vals[k]>=2000&&vals[k]<=2099){y=k;break;}if(y>=0&&vals.length>=y+5){o={year:vals[y],month:vals[y+1],day:vals[y+2],hour:vals[y+3],minute:vals[y+4],second:vals.length>y+5?vals[y+5]:0};}}" +
+                "if(typeof o.second!=='number')o.second=0;" +
+                "if(!(o.year>=2000&&o.year<=2099&&o.month>=1&&o.month<=12&&o.day>=1&&o.day<=31&&o.hour>=0&&o.hour<=23&&o.minute>=0&&o.minute<=59&&o.second>=0&&o.second<=59))return JSON.stringify({ok:false,error:'لم أتعرف على حقول التاريخ والوقت في صفحة Time Settings'});" +
+                "var dt=new Date(o.year,o.month-1,o.day,12,0,0);if(dt.getFullYear()!=o.year||dt.getMonth()!=o.month-1||dt.getDate()!=o.day)return JSON.stringify({ok:false,error:'تاريخ الراوتر غير صالح'});var wd=dt.getDay();o.weekday=wd;o.date=String(o.year)+'-'+('0'+o.month).slice(-2)+'-'+('0'+o.day).slice(-2);o.ok=true;return JSON.stringify(o);}catch(e){return JSON.stringify({ok:false,error:String(e)});}})()";
+        try {
+            macAutomationWebView.evaluateJavascript(read, readRaw -> {
+                if (session.completed) return;
+                JSONObject clock = parseJsJson(readRaw);
+                if (clock != null && clock.optBoolean("ok", false)
+                        && RouterClockReadLogic.isValid(clock.optInt("year", -1), clock.optInt("month", -1),
+                        clock.optInt("day", -1), clock.optInt("hour", -1), clock.optInt("minute", -1),
+                        clock.optInt("second", -1), clock.optInt("weekday", -1))) {
+                    completeClockRead(session, clock, null);
+                    return;
+                }
+                session.lastError = clock == null ? "لم تُرجع صفحة Time Settings بيانات قابلة للقراءة"
+                        : clock.optString("error", "قيم التاريخ أو الوقت غير مكتملة");
+                if (RouterClockReadLogic.shouldRetry(session.attempts, SystemClock.elapsedRealtime() - session.startedAt)) {
+                    mainHandler.postDelayed(() -> pollRouterClock(session), RouterClockReadLogic.POLL_INTERVAL_MS);
+                } else {
+                    completeClockRead(session, null, "تعذرت قراءة ساعة الراوتر بعد " + session.attempts + " محاولة. آخر حالة: " + session.lastError);
+                }
+            });
+        } catch (Exception e) {
+            session.lastError = "تعذر فحص صفحة Time Settings: " + safeMessage(e);
+            if (RouterClockReadLogic.shouldRetry(session.attempts, SystemClock.elapsedRealtime() - session.startedAt)) {
+                mainHandler.postDelayed(() -> pollRouterClock(session), RouterClockReadLogic.POLL_INTERVAL_MS);
+            } else {
+                completeClockRead(session, null, session.lastError);
+            }
+        }
+    }
+
+    private void completeClockRead(ClockReadSession session, JSONObject clock, String error) {
+        if (session == null || session.completed) return;
+        session.completed = true;
+        if (session.timeoutRunnable != null) mainHandler.removeCallbacks(session.timeoutRunnable);
+        session.callback.onResult(clock, error);
     }
 
     private JSONObject parseJsJson(String raw) {

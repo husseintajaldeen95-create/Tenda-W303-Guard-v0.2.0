@@ -10,8 +10,8 @@ android {
         applicationId 'com.tenda.w303guard'
         minSdk 23
         targetSdk 28
-        versionCode 27
-        versionName '0.2.27-router-reconnect'
+        versionCode 28
+        versionName '0.2.28-clock-load-retry'
     }
 
     compileOptions {
